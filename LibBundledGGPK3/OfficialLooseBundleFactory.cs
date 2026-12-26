@@ -12,11 +12,35 @@ namespace LibBundledGGPK3;
 
 internal sealed class OfficialIndexStream(LibGGPK3.Records.FileRecord record) : GGFileStream(record) {
 	private readonly Vector256<byte> originalHash = record.Hash;
+	private bool disposed;
+	public override bool CanRead => !disposed && base.CanRead;
+	public override bool CanWrite => !disposed && base.CanWrite;
+
+	internal void Discard() {
+		Modified = false;
+		_Buffer?.Dispose();
+		_Buffer = null;
+		_Position = 0;
+	}
+
+	protected override void Dispose(bool disposing) {
+		if (disposed)
+			return;
+		base.Dispose(disposing);
+		disposed = true;
+	}
 
 	public override void Flush() {
 		if (!Modified || _Buffer is null)
 			return;
-		Record.Write(new(_Buffer.GetBuffer(), 0, (int)_Buffer.Length), originalHash);
+		var data = _Buffer.ToArray();
+		(Record.Ggpk as BundledGGPK)?.LooseBundleFactory?.Journal?.SetIndexIntent(data);
+		Record.Write(data, originalHash);
+		var backing = Record.Ggpk.UnsafeGetStream();
+		if (backing is FileStream file)
+			file.Flush(true);
+		else
+			backing.Flush();
 		Modified = false;
 	}
 }
@@ -31,6 +55,7 @@ public sealed class OfficialLooseBundleFactory(GGPK ggpk, DirectoryRecord bundle
 	public string OwnedBundlesDirectory { get; } = Path.Combine(Path.GetFullPath(looseBundlesDirectory), "LibGGPK3");
 	public HashSet<string> OwnedFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
 	public HashSet<string> WrittenFiles { get; } = new(StringComparer.OrdinalIgnoreCase);
+	internal OfficialPatchJournal? Journal { get; set; }
 
 	private string GetLoosePath(string bundlePath) => ResolveBundlePath(LooseBundlesDirectory, bundlePath);
 
@@ -82,6 +107,7 @@ public sealed class OfficialLooseBundleFactory(GGPK ggpk, DirectoryRecord bundle
 		var path = GetLoosePath(bundlePath);
 		if (!CanCreateBundle(bundlePath))
 			throw new IOException($"Refusing to overwrite a pre-existing loose bundle: {path}");
+		Journal?.AddWrite(path);
 		Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 		var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None);
 		try {

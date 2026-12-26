@@ -1,4 +1,5 @@
 using System.IO;
+using System.Linq;
 
 using LibBundle3;
 
@@ -13,8 +14,33 @@ namespace LibBundledGGPK3;
 /// </summary>
 public class BundledGGPK : GGPK {
 	/// For processing bundles in ggpk
-	public Index Index { get; }
+	public Index Index { get; private set; }
+	public event System.EventHandler? IndexReloaded;
+
+	internal void ReloadIndex() {
+		var parsePaths = Index.Files.Values.Any(file => file.Path is not null);
+		Index.DiscardBundleToWrite();
+		if (Index.UnsafeGetStream() is OfficialIndexStream stream) {
+			stream.Discard();
+			stream.Dispose();
+		}
+		Index.Dispose();
+		var record = (FileRecord)((DirectoryRecord)Root["Bundles2"]!)["_.index.bin"]!;
+		Index = new(new OfficialIndexStream(record), false, parsePaths, LooseBundleFactory!);
+		IndexReloaded?.Invoke(this, System.EventArgs.Empty);
+	}
 	public OfficialLooseBundleFactory? LooseBundleFactory { get; private set; }
+	public bool IsPatchSessionInvalidated { get; private set; }
+
+	internal void InvalidatePatchSession() {
+		IsPatchSessionInvalidated = true;
+		Index.DiscardBundleToWrite();
+		if (Index.UnsafeGetStream() is OfficialIndexStream stream) {
+			stream.Discard();
+			stream.Dispose();
+		}
+		Index.Dispose();
+	}
 
 	private Index Ctor(bool parsePathsInIndex = true, string? looseBundlesDirectory = null) {
 		try {
@@ -26,6 +52,11 @@ public class BundledGGPK : GGPK {
 				ThrowHelper.Throw<FileNotFoundException>("Cannot find file \"Bundles2/_.index.bin\" in the ggpk");
 			if (looseBundlesDirectory is null)
 				return new(new GGFileStream(index), false, parsePathsInIndex, new GGPKBundleFactory(this, bundles2));
+			var contentPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(looseBundlesDirectory))!, "Content.ggpk");
+			if (baseStream is FileStream backing)
+				contentPath = backing.Name;
+			OfficialPatchJournal.Recover(this, contentPath);
+			OfficialLooseBundlePatchState.Load(contentPath);
 			LooseBundleFactory = new OfficialLooseBundleFactory(this, bundles2, looseBundlesDirectory);
 			return new(new OfficialIndexStream(index), false, parsePathsInIndex, LooseBundleFactory);
 		} catch {

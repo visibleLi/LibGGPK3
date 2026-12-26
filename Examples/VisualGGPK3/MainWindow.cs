@@ -163,8 +163,15 @@ public sealed class MainWindow : Form {
 					try {
 						var ggpk = new BundledGGPK(path, false, OfficialLooseBundlePatch.GetLooseBundlesDirectory(path)); // false to parsePaths manually
 						Ggpk = ggpk;
+						ggpk.IndexReloaded += OnIndexReloaded;
 						Index = ggpk.Index;
 						return Index.ParsePaths();
+					} catch (InvalidDataException ex) {
+						Application.Instance.Invoke(() => {
+							MessageBox.Show(this, "The official patch state is damaged or recovery stopped. Keep every backup file and do not apply another patch.\r\n\r\n" + ex, "Recovery stopped", MessageBoxType.Error);
+							Close();
+					});
+						return -1;
 					} catch (Exception ex) {
 						if (ex is FileNotFoundException or DirectoryNotFoundException) // No _.index.bin
 							Application.Instance.AsyncInvoke(() =>
@@ -180,6 +187,8 @@ public sealed class MainWindow : Form {
 					Expanded = true
 				};
 			}
+			if (failed < 0)
+				return;
 			var buildTreeTask = Index is null || failed == Index.Files.Count ? Task.FromResult<BundleDirectoryTreeItem>(null!) :
 				Task.Run(() => (BundleDirectoryTreeItem)Index.BuildTree(BundleDirectoryTreeItem.GetFuncCreateInstance(BundleTree), BundleFileTreeItem.CreateInstance, true));
 			if (failed != 0)
@@ -222,6 +231,48 @@ public sealed class MainWindow : Form {
 				bundles.Expanded = true;
 			BundleTree.DataStore = bundles;
 		}
+	}
+
+	private void ClearSelectionAndDetails() {
+		clickedItem = null;
+#pragma warning disable CS0618 // Obsolete
+		BundleTree.SelectedItem = null;
+		GGPKTree.SelectedItem = null;
+#pragma warning restore CS0618
+		imageName = null;
+		TextPanel.Text = "";
+		ImagePanel.Image?.Dispose();
+		ImagePanel.Image = null;
+		DatPanel.DataStore = null;
+		((Splitter)((Splitter)Content).Panel2).Panel2 = TextPanel;
+	}
+
+	private void ShowPatchError(Exception ex) {
+		if (Ggpk is BundledGGPK { IsPatchSessionInvalidated: true }) {
+			Index = null;
+			ClearSelectionAndDetails();
+			BundleTree.DataStore = null;
+			GGPKTree.DataStore = null;
+			BundleTree.Enabled = false;
+			GGPKTree.Enabled = false;
+			MessageBox.Show(this, "The patch session is no longer valid after rollback. Editing has stopped. Keep the patch state and all backup files. Close and reopen the file before continuing.\r\n\r\n" + ex, "Reopen required", MessageBoxType.Error);
+			Close();
+			return;
+		}
+		MessageBox.Show(this, "Operation stopped. Keep the patch state and all backup files.\r\n\r\n" + ex, "Error", MessageBoxType.Error);
+	}
+
+	private void OnIndexReloaded(object? sender, EventArgs _) {
+		Application.Instance.Invoke(() => {
+			if (sender is not BundledGGPK ggpk || !ReferenceEquals(Ggpk, ggpk))
+				return;
+			ClearSelectionAndDetails();
+			BundleTree.DataStore = null;
+			Index = ggpk.Index;
+			var bundles = (BundleDirectoryTreeItem)Index.BuildTree(BundleDirectoryTreeItem.GetFuncCreateInstance(BundleTree), BundleFileTreeItem.CreateInstance, true);
+			bundles.Expanded = true;
+			BundleTree.DataStore = bundles;
+		});
 	}
 
 	private void OnSelectionChanged(object? sender, EventArgs _) {
@@ -364,7 +415,7 @@ public sealed class MainWindow : Form {
 				try {
 					OfficialLooseBundlePatch.ApplyFile(bggpk, ggpkPath!, bfi.Record.Path, b);
 				} catch (Exception ex) {
-					MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+					ShowPatchError(ex);
 					return;
 				}
 			} else if (Ggpk is BundledGGPK bggpkCheck && bggpkCheck.LooseBundleFactory is not null) {
@@ -393,7 +444,7 @@ public sealed class MainWindow : Form {
 					var replaced = OfficialLooseBundlePatch.ApplyDirectory(bggpkD, ggpkPath!, bdi, dir);
 					MessageBox.Show(this, $"Replaced {replaced} files from\r\n{dir}", "Done", MessageBoxType.Information);
 				} catch (Exception ex) {
-					MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+					ShowPatchError(ex);
 					return;
 				}
 			} else if (Ggpk is BundledGGPK bggpkDCheck && bggpkDCheck.LooseBundleFactory is not null) {
@@ -413,13 +464,16 @@ public sealed class MainWindow : Form {
 	}
 
 	private void OnRestorePatchClicked(object? sender, EventArgs _) {
-		if (ggpkPath is null || Ggpk is not BundledGGPK bggpk || bggpk.LooseBundleFactory is null
-			|| OfficialLooseBundlePatchState.Load(ggpkPath) is null) {
+		if (ggpkPath is null || Ggpk is not BundledGGPK bggpk || bggpk.LooseBundleFactory is null) {
 			MessageBox.Show(this, "No official loose-bundle patch is active for the currently opened file.", "Info", MessageBoxType.Information);
 			return;
 		}
 		try {
-			OfficialLooseBundlePatch.Restore(ggpkPath);
+			if (OfficialLooseBundlePatchState.Load(ggpkPath) is null) {
+				MessageBox.Show(this, "No official loose-bundle patch is active for the currently opened file.", "Info", MessageBoxType.Information);
+				return;
+			}
+			OfficialLooseBundlePatch.Restore(bggpk, ggpkPath);
 		} catch (OfficialLooseBundlePatchOutdatedException) {
 			if (MessageBox.Show(this,
 				"The embedded index has changed since this patch was applied (the game may have updated). Restoring is no longer safe.\r\n\r\n" +
@@ -430,14 +484,14 @@ public sealed class MainWindow : Form {
 			try {
 				OfficialLooseBundlePatch.DiscardState(ggpkPath);
 			} catch (Exception ex) {
-				MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+				ShowPatchError(ex);
 				return;
 			}
 			MessageBox.Show(this, "Discarded the stale patch records. The current embedded index was not modified. Please reopen the file.", "Done", MessageBoxType.Information);
 			Close();
 			return;
 		} catch (Exception ex) {
-			MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+			ShowPatchError(ex);
 			return;
 		}
 		MessageBox.Show(this, "Restored. Please reopen the file to see the original content.", "Done", MessageBoxType.Information);
@@ -560,7 +614,7 @@ public sealed class MainWindow : Form {
 			}
 			MessageBox.Show(this, $"Replaced {count} files!", "Done", MessageBoxType.Information);
 		} catch (Exception ex) {
-			MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+			ShowPatchError(ex);
 		}
 
 		return;

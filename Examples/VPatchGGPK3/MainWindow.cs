@@ -309,12 +309,11 @@ public class MainWindow : Form {
 			return;
 		}
 
-		if (OfficialLooseBundlePatchState.Load(path) is null) {
-			MessageBox.Show(this, "沒有偵測到由本工具套用的中文化補丁，無需還原", "Info", MessageBoxButtons.OK, MessageBoxType.Information);
-			return;
-		}
-
 		try {
+			if (OfficialLooseBundlePatchState.Load(path) is null) {
+				MessageBox.Show(this, "沒有偵測到由本工具套用的中文化補丁，無需還原", "Info", MessageBoxButtons.OK, MessageBoxType.Information);
+				return;
+			}
 			output.Append($"Restoring: {path}\n", true);
 			await Task.Run(() => OfficialLooseBundlePatch.Restore(path));
 			output.Append("Restored embedded index and removed loose bundle files.\n", true);
@@ -332,7 +331,7 @@ public class MainWindow : Form {
 				OfficialLooseBundlePatch.DiscardState(path);
 				output.Append("已捨棄過期的補丁記錄，目前的內嵌索引未被更動。\n", true);
 			} catch (Exception ex2) {
-				MessageBox.Show(this, ex2.ToString(), "Error", MessageBoxType.Error);
+				MessageBox.Show(this, "操作已停止，請保留補丁記錄和所有備份檔案。\r\n\r\n" + ex2, "Error", MessageBoxType.Error);
 				output.Append("Error!\n", true);
 				return;
 			}
@@ -342,7 +341,7 @@ public class MainWindow : Form {
 			Close();
 			return;
 		} catch (Exception ex) {
-			MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+			MessageBox.Show(this, "還原已停止，請保留補丁記錄和所有備份檔案。\r\n\r\n" + ex, "Error", MessageBoxType.Error);
 			output.Append("Error!\n", true);
 			return;
 		}

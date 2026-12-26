@@ -30,6 +30,7 @@ public sealed class OfficialLooseBundlePatchState {
 	public string IndexBackupPath { get; set; } = "";
 	public string OriginalIndexSha256 { get; set; } = "";
 	public string PatchedIndexSha256 { get; set; } = "";
+	public bool Restoring { get; set; }
 	public List<string> LooseFiles { get; set; } = [];
 	public Dictionary<string, string> PreExistingFiles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 	public Dictionary<string, string> PreExistingBackupPaths { get; set; } = new(StringComparer.OrdinalIgnoreCase);
@@ -47,15 +48,22 @@ public sealed class OfficialLooseBundlePatchState {
 		var statePath = GetStatePath(contentPath);
 		if (!File.Exists(statePath))
 			return null;
-		var state = JsonSerializer.Deserialize<OfficialLooseBundlePatchState>(File.ReadAllText(statePath), JsonOptions)
-			?? throw new InvalidDataException($"Patch state is empty: {statePath}");
-		state.PreExistingFiles ??= new(StringComparer.OrdinalIgnoreCase);
-		return state;
+		try {
+			var state = JsonSerializer.Deserialize<OfficialLooseBundlePatchState>(File.ReadAllText(statePath), JsonOptions)
+				?? throw new InvalidDataException($"Patch state is empty: {statePath}");
+			if (!Path.GetFullPath(state.ContentPath).Equals(Path.GetFullPath(contentPath), StringComparison.OrdinalIgnoreCase)
+				|| string.IsNullOrEmpty(state.IndexBackupPath) || state.LooseFiles is null
+				|| state.PreExistingFiles is null || state.PreExistingBackupPaths is null)
+				throw new InvalidDataException("Invalid patch state fields.");
+			return state;
+		} catch (Exception ex) when (ex is JsonException or IOException or ArgumentException) {
+			throw new InvalidDataException($"Cannot read patch state: {statePath}. Preserve all backup materials and stop patching.", ex);
+		}
 	}
 
 	public void Save() {
 		Directory.CreateDirectory(Path.GetDirectoryName(IndexBackupPath)!);
-		File.WriteAllText(GetStatePath(ContentPath), JsonSerializer.Serialize(this, JsonOptions));
+		OfficialPatchJournal.WriteAtomic(GetStatePath(ContentPath), JsonSerializer.Serialize(this, JsonOptions));
 	}
 
 	public void DeleteState() {
@@ -74,6 +82,7 @@ internal sealed class OfficialLooseBundleTransaction {
 	public required string? PreviousStateJson { get; init; }
 	public required OfficialLooseBundleFactory Factory { get; init; }
 	public required List<string> CreatedBackupPaths { get; init; }
+	public required OfficialPatchJournal Journal { get; init; }
 }
 
 public static class OfficialLooseBundlePatch {
@@ -86,11 +95,22 @@ public static class OfficialLooseBundlePatch {
 			?? throw new InvalidOperationException("Official patches require a loose-bundle factory.");
 		if (!Path.GetFullPath(looseBundlesDirectory).Equals(factory.LooseBundlesDirectory, StringComparison.OrdinalIgnoreCase))
 			throw new InvalidOperationException("The loose-bundle factory must use this Content.ggpk's Bundles2 directory.");
+		var owner = (BundledGGPK)indexRecord.Ggpk;
+		if (owner.IsPatchSessionInvalidated)
+			throw new ObjectDisposedException(nameof(BundledGGPK), "Reopen the GGPK after a failed transaction.");
+		if (OfficialPatchJournal.Recover(owner, contentPath)) {
+			owner.ReloadIndex();
+			indexRecord = (FileRecord)((DirectoryRecord)owner.Root["Bundles2"]!)["_.index.bin"]!;
+		}
 		var currentIndex = indexRecord.Read().ToArray();
 		var existingState = OfficialLooseBundlePatchState.Load(contentPath);
+		if (existingState?.Restoring == true)
+			throw new InvalidOperationException("Finish the interrupted Restore before applying another patch.");
 		if (existingState is not null && !Convert.ToHexString(SHA256.HashData(currentIndex)).Equals(existingState.PatchedIndexSha256, StringComparison.OrdinalIgnoreCase))
 			throw new OfficialLooseBundlePatchOutdatedException("The embedded index changed since the previous patch. Verify the game before discarding stale patch state.");
 		var stateDirectory = OfficialLooseBundlePatchState.GetStateDirectory(contentPath);
+		if (existingState is null && Directory.Exists(stateDirectory) && Directory.EnumerateFileSystemEntries(stateDirectory).Any())
+			throw new InvalidDataException("Unfinished patch materials exist without state. Preserve all backups and stop patching.");
 		var state = existingState ?? new OfficialLooseBundlePatchState {
 			ContentPath = Path.GetFullPath(contentPath),
 			GameDirectory = Path.GetDirectoryName(Path.GetFullPath(contentPath))!,
@@ -106,10 +126,14 @@ public static class OfficialLooseBundlePatch {
 		var createdBackupPaths = new List<string>();
 		try {
 			Directory.CreateDirectory(transactionDirectory);
-			if (existingState is null)
-				File.WriteAllBytes(state.IndexBackupPath, currentIndex);
+			if (existingState is null) {
+				using var backup = new FileStream(state.IndexBackupPath, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+				backup.Write(currentIndex);
+				backup.Flush(true);
+			}
+			var journal = OfficialPatchJournal.Create(contentPath, transactionDirectory, currentIndex, previousStateJson);
+			factory.Journal = journal;
 			var indexSnapshotPath = Path.Combine(transactionDirectory, "index.bin");
-			File.WriteAllBytes(indexSnapshotPath, currentIndex);
 			foreach (var file in state.LooseFiles.Concat(destinations ?? []).Distinct(StringComparer.OrdinalIgnoreCase)) {
 				ValidateStateBundlePath(contentPath, file);
 				if (!File.Exists(file))
@@ -118,10 +142,13 @@ public static class OfficialLooseBundlePatch {
 				Directory.CreateDirectory(Path.GetDirectoryName(snapshot)!);
 				File.Copy(file, snapshot);
 				snapshots.Add(file, snapshot);
+				journal.AddSnapshot(file, snapshot, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(snapshot))));
 				if (!state.LooseFiles.Contains(file, StringComparer.OrdinalIgnoreCase) && !state.PreExistingFiles.ContainsKey(file)) {
 					var backup = Path.Combine(stateDirectory, "pre-existing-v2", Guid.NewGuid().ToString("N"));
 					Directory.CreateDirectory(Path.GetDirectoryName(backup)!);
 					File.Copy(file, backup);
+					using (var saved = new FileStream(backup, FileMode.Open, FileAccess.ReadWrite, FileShare.Read))
+						saved.Flush(true);
 					state.PreExistingFiles.Add(file, Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))));
 					state.PreExistingBackupPaths.Add(file, backup);
 					createdBackupPaths.Add(backup);
@@ -135,13 +162,12 @@ public static class OfficialLooseBundlePatch {
 				PreviousStateJson = previousStateJson,
 				Factory = factory,
 				Snapshots = snapshots,
-				CreatedBackupPaths = createdBackupPaths
+				CreatedBackupPaths = createdBackupPaths,
+				Journal = journal
 			};
 		} catch {
-			if (existingState is null)
-				state.DeleteState();
-			else if (Directory.Exists(transactionDirectory))
-				Directory.Delete(transactionDirectory, true);
+			factory.Journal = null;
+			// Setup failures retain every recovery material; a later open must inspect them.
 			throw;
 		}
 	}
@@ -151,12 +177,25 @@ public static class OfficialLooseBundlePatch {
 		transaction.State.LooseFiles = transaction.State.LooseFiles.Concat(transaction.Factory.WrittenFiles)
 			.Distinct(StringComparer.OrdinalIgnoreCase)
 			.Where(file => File.Exists(file) && !transaction.State.PreExistingFiles.ContainsKey(file)).ToList();
+		var backing = indexRecord.Ggpk.UnsafeGetStream();
+		if (backing is FileStream ggpkFile)
+			ggpkFile.Flush(true);
+		else
+			backing.Flush();
+		foreach (var path in transaction.State.LooseFiles.Concat(transaction.Factory.WrittenFiles).Distinct(StringComparer.OrdinalIgnoreCase)) {
+			using var file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+			file.Flush(true);
+		}
 		transaction.State.Save();
-		Directory.Delete(transaction.Directory, true);
+		transaction.Journal.MarkCommitted();
+		transaction.Factory.Journal = null;
+		// Commit is durable. A failed detach is left for startup, never rolled back as an uncommitted write.
+		try { transaction.Journal.Retire(); } catch (IOException) { } catch (UnauthorizedAccessException) { }
 	}
 
 	private static void Rollback(BundledGGPK ggpk, OfficialLooseBundleTransaction transaction, LibGGPK3.Records.FileRecord indexRecord) {
-		ggpk.Index.DiscardBundleToWrite();
+		transaction.Factory.Journal = null;
+		ggpk.InvalidatePatchSession();
 		indexRecord.Write(File.ReadAllBytes(transaction.IndexSnapshotPath), indexRecord.Hash);
 		foreach (var file in transaction.Factory.WrittenFiles)
 			if (!transaction.Snapshots.ContainsKey(file) && File.Exists(file))
@@ -164,12 +203,17 @@ public static class OfficialLooseBundlePatch {
 		foreach (var (file, snapshot) in transaction.Snapshots) {
 			Directory.CreateDirectory(Path.GetDirectoryName(file)!);
 			File.Copy(snapshot, file, true);
+			using var restored = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+			restored.Flush(true);
 		}
+		ggpk.Flush();
+		if (ggpk.UnsafeGetStream() is FileStream backing)
+			backing.Flush(true);
 		if (!transaction.ExistingPatch)
-			transaction.State.DeleteState();
+			OfficialPatchJournal.RetireState(transaction.State.ContentPath);
 		else {
-			File.WriteAllText(OfficialLooseBundlePatchState.GetStatePath(transaction.State.ContentPath), transaction.PreviousStateJson!);
-			Directory.Delete(transaction.Directory, true);
+			OfficialPatchJournal.WriteAtomic(OfficialLooseBundlePatchState.GetStatePath(transaction.State.ContentPath), transaction.PreviousStateJson!);
+			transaction.Journal.Retire();
 		}
 		foreach (var backup in transaction.CreatedBackupPaths)
 			if (File.Exists(backup))
@@ -219,7 +263,8 @@ public static class OfficialLooseBundlePatch {
 			if (!relative.EndsWith(".bundle.bin", StringComparison.OrdinalIgnoreCase))
 				throw new InvalidDataException($"Invalid prepackaged bundle name: {name}");
 			OfficialLooseBundleFactory.ResolveBundlePath(looseDirectory, relative);
-			var destinationRelative = relative.Contains('/') ? relative : $"LibGGPK3/{relative}";
+			var canonicalRelative = relative[..^".bundle.bin".Length] + ".bundle.bin";
+			var destinationRelative = canonicalRelative.Contains('/') ? canonicalRelative : $"LibGGPK3/{canonicalRelative}";
 			var destination = OfficialLooseBundleFactory.ResolveBundlePath(looseDirectory, destinationRelative);
 			if (!bundlePathMap.TryAdd(relative, destinationRelative))
 				throw new InvalidDataException($"Duplicate bundle in ZIP: {name}");
@@ -228,7 +273,7 @@ public static class OfficialLooseBundlePatch {
 		}
 		var indexData = ReadEntry(indexEntries[0]);
 		// Index uses an unsafe table reader; check lengths before handing it external bytes.
-		ValidateIndexLayout(indexData);
+		OfficialPatchValidation.ValidateIndex(indexData);
 		// Read the current embedded bytes, not a possibly stale in-memory index from an earlier patch.
 		var indexFactory = new IndexOnlyBundleFactory();
 		using var sourceStream = new MemoryStream();
@@ -252,7 +297,7 @@ public static class OfficialLooseBundlePatch {
 			}
 			candidate.Save(Oodle.Compressor.Invalid);
 			var indexDataToWrite = sourceStream.ToArray();
-			ValidateIndexLayout(indexDataToWrite);
+			OfficialPatchValidation.ValidateIndex(indexDataToWrite);
 			using var verified = new BundleIndex(new MemoryStream(indexDataToWrite, false), leaveOpen: false, parsePaths: false, indexFactory);
 			if (verified.Bundles.Length != expectedBundles.Length)
 				throw new InvalidDataException("Rewritten prepackaged index changed the bundle count.");
@@ -275,6 +320,8 @@ public static class OfficialLooseBundlePatch {
 			foreach (var bundle in verified.Bundles.Span) {
 				var path = OfficialLooseBundleFactory.ResolveBundlePath(looseDirectory, bundle.Path);
 				referenced.Add(path);
+				if (bundles.TryGetValue(path, out var packagedData))
+					OfficialPatchValidation.ValidateBundle(packagedData, bundle.UncompressedSize);
 				if (!bundles.ContainsKey(path) && !File.Exists(path)
 					&& (!bundles2.TryFindNode(bundle.Path, out var node) || node is not FileRecord)
 					&& !currentReferences.Contains(path))
@@ -290,6 +337,7 @@ public static class OfficialLooseBundlePatch {
 			var transaction = BeginTransaction(contentPath, looseDirectory, indexRecord, bundles.Keys);
 			try {
 				foreach (var (path, data) in bundles) {
+					transaction.Journal.AddWrite(path);
 					Directory.CreateDirectory(Path.GetDirectoryName(path)!);
 					using (var output = new FileStream(path, File.Exists(path) ? FileMode.Truncate : FileMode.CreateNew, FileAccess.Write, FileShare.None)) {
 						transaction.Factory.TrackWrittenFile(path);
@@ -297,7 +345,9 @@ public static class OfficialLooseBundlePatch {
 					}
 					progress?.Invoke(Path.GetRelativePath(Path.GetDirectoryName(Path.GetFullPath(contentPath))!, path));
 				}
+				transaction.Journal.SetIndexIntent(indexDataToWrite);
 				indexRecord.Write(indexDataToWrite, indexRecord.Hash);
+				ggpk.ReloadIndex();
 				Complete(transaction, indexRecord);
 				return bundles.Count;
 			} catch {
@@ -321,67 +371,6 @@ public static class OfficialLooseBundlePatch {
 		using var data = new MemoryStream();
 		input.CopyTo(data);
 		return data.ToArray();
-	}
-
-	private static void ValidateIndexLayout(byte[] indexData) {
-		using var stream = new MemoryStream(indexData, false);
-		using var reader = new BinaryReader(stream, Encoding.UTF8, true);
-		if (stream.Length < 60)
-			throw new InvalidDataException("Truncated index bundle header.");
-		var size = reader.ReadInt32();
-		var compressedSize = reader.ReadInt32();
-		var headerSize = reader.ReadInt32();
-		stream.Position = 36;
-		var chunks = reader.ReadInt32();
-		var chunkSize = reader.ReadInt32();
-		if (size <= 0 || compressedSize < 0 || chunkSize <= 0 || chunks <= 0
-			|| chunks != (size + (long)chunkSize - 1) / chunkSize || headerSize != 48L + chunks * 4L
-			|| 12L + headerSize + compressedSize != stream.Length)
-			throw new InvalidDataException("Invalid index bundle header lengths.");
-		stream.Position = 60;
-		long compressedTotal = 0;
-		for (var i = 0; i < chunks; ++i) {
-			var length = reader.ReadInt32();
-			if (length <= 0 || length > Oodle.GetCompressedBufferSize(chunkSize))
-				throw new InvalidDataException("Invalid index chunk length.");
-			compressedTotal += length;
-		}
-		if (compressedTotal != compressedSize)
-			throw new InvalidDataException("Invalid index compressed size.");
-		using var bundle = new Bundle(stream, true);
-		using var payload = new MemoryStream(bundle.ReadWithoutCache(), false);
-		using var table = new BinaryReader(payload);
-		int Count(int recordSize) {
-			var count = table.ReadInt32();
-			if (count < 0 || count > (payload.Length - payload.Position) / recordSize)
-				throw new InvalidDataException("Truncated index table.");
-			return count;
-		}
-		var sizes = new int[Count(8)];
-		for (var i = 0; i < sizes.Length; ++i) {
-			var length = table.ReadInt32();
-			if (length <= 0 || length > payload.Length - payload.Position - 4)
-				throw new InvalidDataException("Invalid index bundle name length.");
-			payload.Position += length;
-			sizes[i] = table.ReadInt32();
-			if (sizes[i] < 0)
-				throw new InvalidDataException("Negative bundle size in index.");
-		}
-		var files = Count(20);
-		for (var i = 0; i < files; ++i) {
-			table.ReadUInt64();
-			var bundleId = table.ReadInt32();
-			var offset = table.ReadInt32();
-			var length = table.ReadInt32();
-			if ((uint)bundleId >= (uint)sizes.Length || offset < 0 || length < 0 || offset + (long)length > sizes[bundleId])
-				throw new InvalidDataException("Invalid file range in index.");
-		}
-		var directories = Count(20);
-		if (directories == 0)
-			throw new InvalidDataException("Index has no directory table.");
-		payload.Position += directories * 16L;
-		if (payload.Position > payload.Length)
-			throw new InvalidDataException("Truncated index directory table.");
 	}
 
 	/// <summary>
@@ -450,23 +439,55 @@ public static class OfficialLooseBundlePatch {
 		ApplyFiles(ggpk, contentPath, [(targetPath, newContent.ToArray())]);
 
 	public static void Restore(string contentPath) {
+		using var ggpk = new GGPK(contentPath);
+		RestoreCore(ggpk, contentPath);
+	}
+
+	public static void Restore(BundledGGPK ggpk, string contentPath) {
+		if (ggpk.IsPatchSessionInvalidated || ggpk.LooseBundleFactory is null
+			|| !ggpk.LooseBundleFactory.LooseBundlesDirectory.Equals(GetLooseBundlesDirectory(contentPath), StringComparison.OrdinalIgnoreCase))
+			throw new InvalidOperationException("Reopen the matching official-client GGPK before restoring.");
+		try {
+			RestoreCore(ggpk, contentPath);
+			ggpk.ReloadIndex();
+		} catch (OfficialLooseBundlePatchOutdatedException) {
+			throw;
+		} catch {
+			ggpk.InvalidatePatchSession();
+			throw;
+		}
+	}
+
+	private static void RestoreCore(GGPK ggpk, string contentPath) {
+		if (OfficialPatchJournal.Recover(ggpk, contentPath) && ggpk is BundledGGPK bundled)
+			bundled.ReloadIndex();
 		var state = OfficialLooseBundlePatchState.Load(contentPath)
 			?? throw new FileNotFoundException($"No official loose-bundle patch state exists for: {contentPath}");
 		var original = File.ReadAllBytes(state.IndexBackupPath);
-		using var ggpk = new GGPK(contentPath);
+		if (!Convert.ToHexString(SHA256.HashData(original)).Equals(state.OriginalIndexSha256, StringComparison.OrdinalIgnoreCase))
+			throw new InvalidDataException("Original index backup hash mismatch. Preserve all backup materials and stop patching.");
 		if (!ggpk.Root.TryFindNode("Bundles2/_.index.bin", out var node) || node is not FileRecord indexRecord)
 			throw new FileNotFoundException($"Cannot find embedded Bundles2/_.index.bin in: {contentPath}");
 		var currentHash = Convert.ToHexString(SHA256.HashData(indexRecord.Read()));
-		if (!currentHash.Equals(state.PatchedIndexSha256, StringComparison.OrdinalIgnoreCase))
+		var alreadyRestored = state.Restoring && currentHash.Equals(state.OriginalIndexSha256, StringComparison.OrdinalIgnoreCase);
+		if (!alreadyRestored && !currentHash.Equals(state.PatchedIndexSha256, StringComparison.OrdinalIgnoreCase))
 			throw new OfficialLooseBundlePatchOutdatedException("The embedded index changed since this patch was applied. The game may have updated; verify/restore the game, or call OfficialLooseBundlePatch.DiscardState() to clear the stale patch records, before removing loose files.");
+		foreach (var file in state.LooseFiles)
+			ValidateStateBundlePath(contentPath, file);
+		state.Restoring = true;
+		state.Save();
 		RestorePreExistingFiles(state);
-		indexRecord.Write(original, indexRecord.Hash);
+		if (!alreadyRestored)
+			indexRecord.Write(original, indexRecord.Hash);
+		ggpk.Flush();
+		if (ggpk.UnsafeGetStream() is FileStream fileStream)
+			fileStream.Flush(true);
 		foreach (var file in state.LooseFiles) {
 			if (File.Exists(file))
 				File.Delete(file);
 		}
 		CleanupCustomDirectory(state.ContentPath);
-		state.DeleteState();
+		OfficialPatchJournal.RetireState(state.ContentPath);
 	}
 
 	private static void RestorePreExistingFiles(OfficialLooseBundlePatchState state) {
@@ -477,8 +498,12 @@ public static class OfficialLooseBundlePatch {
 					: Path.Combine(Path.GetDirectoryName(state.IndexBackupPath)!, "pre-existing", Path.GetRelativePath(GetCustomBundleDirectory(state.ContentPath), file));
 				if (!File.Exists(backup))
 					throw new FileNotFoundException($"Backup for pre-existing loose bundle was not found: {backup}");
+				if (!Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(backup))).Equals(hash, StringComparison.OrdinalIgnoreCase))
+					throw new InvalidDataException("Pre-existing bundle backup hash mismatch. Preserve all recovery materials.");
 				Directory.CreateDirectory(Path.GetDirectoryName(file)!);
 				File.Copy(backup, file, true);
+				using var restored = new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.Read);
+				restored.Flush(true);
 			}
 		}
 	}
