@@ -183,12 +183,12 @@ public sealed class MainWindow : Form {
 						return 0;
 					}
 				});
+				if (failed < 0)
+					return;
 				GGPKTree.DataStore = new GGPKDirectoryTreeItem(Ggpk!.Root, null, GGPKTree) {
 					Expanded = true
 				};
 			}
-			if (failed < 0)
-				return;
 			var buildTreeTask = Index is null || failed == Index.Files.Count ? Task.FromResult<BundleDirectoryTreeItem>(null!) :
 				Task.Run(() => (BundleDirectoryTreeItem)Index.BuildTree(BundleDirectoryTreeItem.GetFuncCreateInstance(BundleTree), BundleFileTreeItem.CreateInstance, true));
 			if (failed != 0)
@@ -469,11 +469,10 @@ public sealed class MainWindow : Form {
 			return;
 		}
 		try {
-			if (OfficialLooseBundlePatchState.Load(ggpkPath) is null) {
-				MessageBox.Show(this, "No official loose-bundle patch is active for the currently opened file.", "Info", MessageBoxType.Information);
-				return;
-			}
 			OfficialLooseBundlePatch.Restore(bggpk, ggpkPath);
+		} catch (FileNotFoundException ex) when (ex.FileName == OfficialLooseBundlePatchState.GetStatePath(ggpkPath)) {
+			MessageBox.Show(this, "No official loose-bundle patch is active for the currently opened file.", "Info", MessageBoxType.Information);
+			return;
 		} catch (OfficialLooseBundlePatchOutdatedException) {
 			if (MessageBox.Show(this,
 				"The embedded index has changed since this patch was applied (the game may have updated). Restoring is no longer safe.\r\n\r\n" +

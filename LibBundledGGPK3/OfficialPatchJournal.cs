@@ -29,6 +29,7 @@ internal sealed class OfficialPatchJournal {
 		public required string Phase { get; set; }
 		public required List<Snapshot> Snapshots { get; set; }
 		public required List<string> Writes { get; set; }
+		public OfficialIndexReplacement? IndexReplacement { get; set; }
 	}
 
 	private static readonly JsonSerializerOptions JsonOptions = new() {
@@ -36,7 +37,7 @@ internal sealed class OfficialPatchJournal {
 		UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
 	};
 	private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
-	private readonly string directory;
+	private string directory;
 	private readonly JournalData data;
 
 	private OfficialPatchJournal(string directory, JournalData data) {
@@ -71,6 +72,15 @@ internal sealed class OfficialPatchJournal {
 		}
 		journal.Save();
 		return journal;
+	}
+
+	internal void Activate(string transactionDirectory) {
+		transactionDirectory = Below(Path.Combine(OfficialLooseBundlePatchState.GetStateDirectory(data.ContentPath), "transactions"), transactionDirectory);
+		foreach (var snapshot in data.Snapshots)
+			snapshot.SnapshotPath = Path.Combine(transactionDirectory, Path.GetRelativePath(directory, snapshot.SnapshotPath));
+		Save();
+		Directory.Move(directory, transactionDirectory);
+		directory = transactionDirectory;
 	}
 
 	internal void AddSnapshot(string destination, string snapshotPath, string sha256) {
@@ -111,6 +121,24 @@ internal sealed class OfficialPatchJournal {
 		data.ExpectedIndexSha256 = hash;
 		data.Phase = "WritingIndex";
 		Save();
+	}
+
+	internal void ReplaceIndex(FileRecord record, byte[] nextIndex) {
+		lock (record.Ggpk.UnsafeGetStream()) {
+			SetIndexIntent(nextIndex);
+			if (data.IndexReplacement is not null)
+				throw new InvalidOperationException("The transaction already has a physical index replacement.");
+			data.IndexReplacement = OfficialIndexReplacement.Prepare(record, nextIndex);
+			Save();
+			data.IndexReplacement.Write(record, nextIndex);
+		}
+	}
+
+	internal bool RollbackIndex(GGPK ggpk, byte[] beforeIndex) {
+		if (data.IndexReplacement is null)
+			return false;
+		data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!);
+		return true;
 	}
 
 	internal void MarkCommitted() {
@@ -155,9 +183,28 @@ internal sealed class OfficialPatchJournal {
 		var transactions = FullPath(Path.Combine(stateDirectory, "transactions"));
 		if (!Directory.Exists(transactions))
 			return false;
-		var directories = Directory.GetDirectories(transactions);
-		if (directories.Length == 0)
+		var preparing = Directory.GetDirectories(transactions, ".preparing-*")
+			.Where(path => Guid.TryParseExact(Path.GetFileName(path)[".preparing-".Length..], "N", out _)).ToArray();
+		var directories = Directory.GetDirectories(transactions).Except(preparing, Paths).ToArray();
+		if (directories.Length == 0) {
+			if (preparing.Length == 0) {
+				if (!Directory.EnumerateFileSystemEntries(transactions).Any()
+					&& !Directory.EnumerateFileSystemEntries(stateDirectory).Any(path => !Paths.Equals(path, transactions)))
+					RetireDirectory(stateDirectory, stateDirectory);
+				return false;
+			}
+			ValidateTree(stateDirectory);
+			var savedState = OfficialLooseBundlePatchState.GetStatePath(contentPath);
+			if (File.Exists(savedState))
+				ValidateState(File.ReadAllText(savedState), contentPath);
+			else if (Directory.EnumerateFileSystemEntries(stateDirectory).Any(path => !Paths.Equals(path, transactions)))
+				throw Invalid("Unactivated preparation coexists with backup materials but no patch state.");
+			foreach (var staging in preparing)
+				RetireDirectory(staging, stateDirectory);
+			if (!File.Exists(savedState) && !Directory.EnumerateFileSystemEntries(transactions).Any())
+				RetireDirectory(stateDirectory, stateDirectory);
 			return false;
+		}
 		if (directories.Length != 1)
 			throw Invalid("Multiple official patch transactions require manual recovery.");
 		// Validate the entire cleanup tree, including unreferenced files, before changing any data.
@@ -174,6 +221,8 @@ internal sealed class OfficialPatchJournal {
 			throw Invalid("Invalid transaction phase or index intent.");
 		if (data.ExpectedIndexSha256 is not null)
 			ValidateHash(data.ExpectedIndexSha256);
+		if (data.IndexReplacement is not null && data.ExpectedIndexSha256 is null)
+			throw Invalid("Physical index replacement is missing its index intent.");
 
 		var indexPath = Below(directory, Path.Combine(directory, "index.bin"));
 		var beforeIndex = File.ReadAllBytes(indexPath);
@@ -196,17 +245,29 @@ internal sealed class OfficialPatchJournal {
 			if (!writes.Add(BundlePath(contentPath, path)))
 				throw Invalid("Duplicate loose write intent.");
 
-		if (data.PreviousStateJson is null)
-			VerifyFile(Below(stateDirectory, Path.Combine(stateDirectory, "original.index.bin")), data.IndexSnapshotSha256);
-		else if (!Paths.Equals(ValidateState(data.PreviousStateJson, contentPath).PatchedIndexSha256, data.IndexSnapshotSha256))
+		if (data.PreviousStateJson is null) {
+			var originalPath = Below(stateDirectory, Path.Combine(stateDirectory, "original.index.bin"));
+			if (File.Exists(originalPath))
+				VerifyFile(originalPath, data.IndexSnapshotSha256);
+			else if (data.Phase != "WritingBundles" || data.Writes.Count != 0)
+				throw Invalid("Original index backup is missing after transaction writes began.");
+		} else if (!Paths.Equals(ValidateState(data.PreviousStateJson, contentPath).PatchedIndexSha256, data.IndexSnapshotSha256))
 			throw Invalid("Previous patch state does not match the index snapshot.");
 		var statePath = OfficialLooseBundlePatchState.GetStatePath(contentPath);
 		var currentState = File.Exists(statePath) ? ValidateState(File.ReadAllText(statePath), contentPath) : null;
 		if (ggpk.UnsafeGetStream() is FileStream backing && !Paths.Equals(FullPath(backing.Name), contentPath))
 			throw Invalid("GGPK stream does not match the transaction content path.");
-		if (!ggpk.Root.TryFindNode("Bundles2/_.index.bin", out var node) || node is not FileRecord indexRecord)
-			throw Invalid("Cannot find embedded Bundles2/_.index.bin for recovery.");
-		var currentHash = Hash(indexRecord.Read());
+		data.IndexReplacement?.Validate(ggpk, beforeIndex, data.ExpectedIndexSha256!, data.Phase == "Committed");
+		FileRecord? indexRecord = null;
+		string currentHash;
+		if (data.IndexReplacement is not null)
+			currentHash = data.Phase == "Committed" ? data.ExpectedIndexSha256! : data.IndexSnapshotSha256;
+		else {
+			if (!ggpk.Root.TryFindNode("Bundles2/_.index.bin", out var node) || node is not FileRecord record)
+				throw Invalid("Cannot find embedded Bundles2/_.index.bin for recovery.");
+			indexRecord = record;
+			currentHash = Hash(indexRecord.Read());
+		}
 		if (!Paths.Equals(currentHash, data.IndexSnapshotSha256) && !Paths.Equals(currentHash, data.ExpectedIndexSha256))
 			throw Invalid("Current index matches neither the snapshot nor the intended index.");
 		if (data.Phase == "Committed") {
@@ -231,7 +292,10 @@ internal sealed class OfficialPatchJournal {
 			if (!destinations.Contains(destination) && File.Exists(destination))
 				File.Delete(destination);
 		}
-		indexRecord.Write(beforeIndex, indexRecord.Hash);
+		if (data.IndexReplacement is not null)
+			data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!);
+		else
+			indexRecord!.Write(beforeIndex, indexRecord.Hash);
 		ggpk.Flush();
 		if (ggpk.UnsafeGetStream() is FileStream stream)
 			stream.Flush(true);

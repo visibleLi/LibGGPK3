@@ -310,13 +310,12 @@ public class MainWindow : Form {
 		}
 
 		try {
-			if (OfficialLooseBundlePatchState.Load(path) is null) {
-				MessageBox.Show(this, "沒有偵測到由本工具套用的中文化補丁，無需還原", "Info", MessageBoxButtons.OK, MessageBoxType.Information);
-				return;
-			}
 			output.Append($"Restoring: {path}\n", true);
 			await Task.Run(() => OfficialLooseBundlePatch.Restore(path));
 			output.Append("Restored embedded index and removed loose bundle files.\n", true);
+		} catch (FileNotFoundException ex) when (ex.FileName == OfficialLooseBundlePatchState.GetStatePath(path)) {
+			MessageBox.Show(this, "沒有偵測到由本工具套用的中文化補丁，無需還原", "Info", MessageBoxButtons.OK, MessageBoxType.Information);
+			return;
 		} catch (OfficialLooseBundlePatchOutdatedException) {
 			output.Append("偵測到內嵌索引已變更（遊戲可能已更新），無法安全還原。\n", true);
 			if (MessageBox.Show(this,

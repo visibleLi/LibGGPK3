@@ -34,8 +34,11 @@ internal sealed class OfficialIndexStream(LibGGPK3.Records.FileRecord record) : 
 		if (!Modified || _Buffer is null)
 			return;
 		var data = _Buffer.ToArray();
-		(Record.Ggpk as BundledGGPK)?.LooseBundleFactory?.Journal?.SetIndexIntent(data);
-		Record.Write(data, originalHash);
+		var journal = (Record.Ggpk as BundledGGPK)?.LooseBundleFactory?.Journal;
+		if (journal is not null)
+			journal.ReplaceIndex(Record, data);
+		else
+			Record.Write(data, originalHash);
 		var backing = Record.Ggpk.UnsafeGetStream();
 		if (backing is FileStream file)
 			file.Flush(true);

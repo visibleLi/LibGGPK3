@@ -31,6 +31,18 @@ public class BundledGGPK : GGPK {
 	}
 	public OfficialLooseBundleFactory? LooseBundleFactory { get; private set; }
 	public bool IsPatchSessionInvalidated { get; private set; }
+	internal bool RecoveredPatchTransaction { get; set; }
+	private int patchOperationActive;
+
+	internal System.IDisposable EnterPatchOperation() {
+		if (System.Threading.Interlocked.CompareExchange(ref patchOperationActive, 1, 0) != 0)
+			throw new System.InvalidOperationException("An official patch operation is already active on this GGPK instance.");
+		return new PatchOperation(this);
+	}
+
+	private sealed class PatchOperation(BundledGGPK owner) : System.IDisposable {
+		public void Dispose() => System.Threading.Interlocked.Exchange(ref owner.patchOperationActive, 0);
+	}
 
 	internal void InvalidatePatchSession() {
 		IsPatchSessionInvalidated = true;
@@ -44,6 +56,12 @@ public class BundledGGPK : GGPK {
 
 	private Index Ctor(bool parsePathsInIndex = true, string? looseBundlesDirectory = null) {
 		try {
+			if (looseBundlesDirectory is not null) {
+				var contentPath = baseStream is FileStream backing ? backing.Name
+					: Path.Combine(Path.GetDirectoryName(Path.GetFullPath(looseBundlesDirectory))!, "Content.ggpk");
+				var recovered = OfficialPatchJournal.Recover(this, contentPath);
+				RecoveredPatchTransaction = OfficialLooseBundlePatchState.Load(contentPath) is null && recovered;
+			}
 			var bundles2 = Root["Bundles2"] as DirectoryRecord;
 			if (bundles2 is null)
 				ThrowHelper.Throw<DirectoryNotFoundException>("Cannot find directory \"Bundles2\" in the ggpk");
@@ -52,11 +70,6 @@ public class BundledGGPK : GGPK {
 				ThrowHelper.Throw<FileNotFoundException>("Cannot find file \"Bundles2/_.index.bin\" in the ggpk");
 			if (looseBundlesDirectory is null)
 				return new(new GGFileStream(index), false, parsePathsInIndex, new GGPKBundleFactory(this, bundles2));
-			var contentPath = Path.Combine(Path.GetDirectoryName(Path.GetFullPath(looseBundlesDirectory))!, "Content.ggpk");
-			if (baseStream is FileStream backing)
-				contentPath = backing.Name;
-			OfficialPatchJournal.Recover(this, contentPath);
-			OfficialLooseBundlePatchState.Load(contentPath);
 			LooseBundleFactory = new OfficialLooseBundleFactory(this, bundles2, looseBundlesDirectory);
 			return new(new OfficialIndexStream(index), false, parsePathsInIndex, LooseBundleFactory);
 		} catch {
