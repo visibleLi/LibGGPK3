@@ -38,6 +38,7 @@ public sealed class MainWindow : Form {
 	private string? imageName;
 	private ITreeItem? clickedItem;
 	private bool firstSelected;
+	private string? ggpkPath;
 
 	public MainWindow(string? path = null) {
 #if Mac
@@ -144,6 +145,7 @@ public sealed class MainWindow : Form {
 
 			if (!File.Exists(path))
 				throw new FileNotFoundException(path);
+			ggpkPath = path;
 
 			int failed;
 			if (path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase)) {
@@ -159,7 +161,7 @@ public sealed class MainWindow : Form {
 			} else {
 				failed = await Task.Run(() => {
 					try {
-						var ggpk = new BundledGGPK(path, false); // false to parsePaths manually
+						var ggpk = new BundledGGPK(path, false, OfficialLooseBundlePatch.GetLooseBundlesDirectory(path)); // false to parsePaths manually
 						Ggpk = ggpk;
 						Index = ggpk.Index;
 						return Index.ParsePaths();
@@ -187,7 +189,8 @@ public sealed class MainWindow : Form {
 				new ButtonMenuItem(OnExtractClicked) { Text = "Extract" },
 				new ButtonMenuItem(OnReplaceClicked) { Text = "Replace" },
 				new ButtonMenuItem(OnCopyPathClicked) { Text = "Copy Path" },
-				new ButtonMenuItem(OnExportDdsClicked) { Text = "Export .dds to .png" }
+				new ButtonMenuItem(OnExportDdsClicked) { Text = "Export .dds to .png" },
+				new ButtonMenuItem(OnRestorePatchClicked) { Text = "Restore Official Patch" }
 			);
 			GGPKTree.MouseUp += (s, e) => {
 				if (e.Buttons == MouseButtons.Alternate && GGPKTree.GetNodeAt(e.Location) is ITreeItem item) {
@@ -355,7 +358,24 @@ public sealed class MainWindow : Form {
 			if (ofd.ShowDialog(this) != DialogResult.Ok)
 				return;
 			var b = File.ReadAllBytes(ofd.FileName);
-			fi.Write(b);
+			if (fi is BundleFileTreeItem bfi && Ggpk is BundledGGPK bggpk && bggpk.LooseBundleFactory is not null) {
+				// Standalone client: route through the official loose-bundle patch transaction
+				// instead of writing the embedded bundle directly.
+				try {
+					OfficialLooseBundlePatch.ApplyFile(bggpk, ggpkPath!, bfi.Record.Path, b);
+				} catch (Exception ex) {
+					MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+					return;
+				}
+			} else if (Ggpk is BundledGGPK bggpkCheck && bggpkCheck.LooseBundleFactory is not null) {
+				// This file is embedded directly in the GGPK (not in a bundle). While the official
+				// loose-bundle patch system is active, direct GGPK writes are blocked so every patch
+				// write goes through its transaction/state tracking -- otherwise Restore() would have
+				// no way to know about (or undo) this edit.
+				MessageBox.Show(this, "This file is embedded directly in the GGPK, not in a bundle. Direct edits are blocked while the official loose-bundle patch system is active for this file, to avoid bypassing its transaction and state tracking.", "Blocked", MessageBoxType.Warning);
+				return;
+			} else
+				fi.Write(b);
 			MessageBox.Show(this, $"Replaced {b.Length} bytes from\r\n{ofd.FileName}", "Done", MessageBoxType.Information);
 		} else if (clickedItem is DirectoryTreeItem di) {
 			using var ofd = new OpenFileDialog() {
@@ -366,7 +386,22 @@ public sealed class MainWindow : Form {
 			if (ofd.ShowDialog(this) != DialogResult.Ok)
 				return;
 			var dir = Path.GetDirectoryName(ofd.FileName)!;
-			MessageBox.Show(this, $"Replaced {di.Replace(dir)} files from\r\n{dir}", "Done", MessageBoxType.Information);
+			if (di is BundleDirectoryTreeItem bdi && Ggpk is BundledGGPK bggpkD && bggpkD.LooseBundleFactory is not null) {
+				// Standalone client: same official loose-bundle patch transaction as single-file
+				// replace, wrapped around the existing recursive file-matching logic.
+				try {
+					var replaced = OfficialLooseBundlePatch.ApplyDirectory(bggpkD, ggpkPath!, bdi, dir);
+					MessageBox.Show(this, $"Replaced {replaced} files from\r\n{dir}", "Done", MessageBoxType.Information);
+				} catch (Exception ex) {
+					MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+					return;
+				}
+			} else if (Ggpk is BundledGGPK bggpkDCheck && bggpkDCheck.LooseBundleFactory is not null) {
+				// This folder is embedded directly in the GGPK (not in a bundle); same block as above.
+				MessageBox.Show(this, "This folder is embedded directly in the GGPK, not in a bundle. Direct batch edits are blocked while the official loose-bundle patch system is active, to avoid bypassing its transaction and state tracking.", "Blocked", MessageBoxType.Warning);
+				return;
+			} else
+				MessageBox.Show(this, $"Replaced {di.Replace(dir)} files from\r\n{dir}", "Done", MessageBoxType.Information);
 		}
 
 		var bd2 = (GGPKTree.DataStore as GGPKDirectoryTreeItem)?.ChildItems.FirstOrDefault(t => t.Text == "Bundles2");
@@ -375,6 +410,38 @@ public sealed class MainWindow : Form {
 			GGPKTree.RefreshItem(g);
 		}
 		OnSelectionChanged(BundleTree, EventArgs.Empty);
+	}
+
+	private void OnRestorePatchClicked(object? sender, EventArgs _) {
+		if (ggpkPath is null || Ggpk is not BundledGGPK bggpk || bggpk.LooseBundleFactory is null
+			|| OfficialLooseBundlePatchState.Load(ggpkPath) is null) {
+			MessageBox.Show(this, "No official loose-bundle patch is active for the currently opened file.", "Info", MessageBoxType.Information);
+			return;
+		}
+		try {
+			OfficialLooseBundlePatch.Restore(ggpkPath);
+		} catch (OfficialLooseBundlePatchOutdatedException) {
+			if (MessageBox.Show(this,
+				"The embedded index has changed since this patch was applied (the game may have updated). Restoring is no longer safe.\r\n\r\n" +
+				"If you have verified the game has updated (or verified the game files), you can discard the stale patch records instead: this removes the loose bundle files and the saved state WITHOUT touching the current embedded index.\r\n\r\n" +
+				"Discard the stale patch records now?",
+				"Game updated?", MessageBoxButtons.YesNo, MessageBoxType.Warning) != DialogResult.Yes)
+				return;
+			try {
+				OfficialLooseBundlePatch.DiscardState(ggpkPath);
+			} catch (Exception ex) {
+				MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+				return;
+			}
+			MessageBox.Show(this, "Discarded the stale patch records. The current embedded index was not modified. Please reopen the file.", "Done", MessageBoxType.Information);
+			Close();
+			return;
+		} catch (Exception ex) {
+			MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
+			return;
+		}
+		MessageBox.Show(this, "Restored. Please reopen the file to see the original content.", "Done", MessageBoxType.Information);
+		Close();
 	}
 
 	private void OnCopyPathClicked(object? sender, EventArgs _) {
@@ -466,12 +533,31 @@ public sealed class MainWindow : Form {
 			if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) || !File.Exists(path))
 				goto err;
 
+			var looseFactory = (Ggpk as BundledGGPK)?.LooseBundleFactory;
 			int count;
-			using (var zip = ZipFile.OpenRead(path))
-				count = sender == GGPKTree
-					? GGPK.Replace((Ggpk ?? throw ThrowHelper.Create<InvalidOperationException>("GGPK replacing is not supported in Steam/Epic mode"))
-						.Root, zip.Entries)
-					: LibBundle3.Index.Replace(Index!, zip.Entries);
+			if (sender == GGPKTree) {
+				if (looseFactory is not null) {
+					MessageBox.Show(this, "This replaces files embedded directly in the GGPK, not in a bundle. It's blocked while the official loose-bundle patch system is active, to avoid bypassing its transaction and state tracking.", "Blocked", MessageBoxType.Warning);
+					return;
+				}
+				using var zip = ZipFile.OpenRead(path);
+				count = GGPK.Replace((Ggpk ?? throw ThrowHelper.Create<InvalidOperationException>("GGPK replacing is not supported in Steam/Epic mode"))
+					.Root, zip.Entries);
+			} else if (looseFactory is not null) {
+				// Standalone client: route through the official loose-bundle patch transaction
+				// instead of writing the embedded bundles directly.
+				using var zip = ZipFile.OpenRead(path);
+				count = OfficialLooseBundlePatch.ApplyZip((BundledGGPK)Ggpk!, ggpkPath!, zip);
+				var bd2 = (GGPKTree.DataStore as GGPKDirectoryTreeItem)?.ChildItems.FirstOrDefault(t => t.Text == "Bundles2");
+				if (bd2 is GGPKDirectoryTreeItem g) {
+					g._ChildItems = null; // Update tree
+					GGPKTree.RefreshItem(g);
+				}
+				OnSelectionChanged(BundleTree, EventArgs.Empty);
+			} else {
+				using var zip = ZipFile.OpenRead(path);
+				count = LibBundle3.Index.Replace(Index!, zip.Entries);
+			}
 			MessageBox.Show(this, $"Replaced {count} files!", "Done", MessageBoxType.Information);
 		} catch (Exception ex) {
 			MessageBox.Show(this, ex.ToString(), "Error", MessageBoxType.Error);
