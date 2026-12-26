@@ -56,9 +56,8 @@ public class BundledGGPK : GGPK {
 
 	private Index Ctor(bool parsePathsInIndex = true, string? looseBundlesDirectory = null) {
 		try {
-			if (looseBundlesDirectory is not null) {
-				var contentPath = baseStream is FileStream backing ? backing.Name
-					: Path.Combine(Path.GetDirectoryName(Path.GetFullPath(looseBundlesDirectory))!, "Content.ggpk");
+			if (looseBundlesDirectory is not null && baseStream is FileStream backing) {
+				var contentPath = backing.Name;
 				var recovered = OfficialPatchJournal.Recover(this, contentPath);
 				RecoveredPatchTransaction = OfficialLooseBundlePatchState.Load(contentPath) is null && recovered;
 			}

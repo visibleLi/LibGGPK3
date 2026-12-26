@@ -116,10 +116,10 @@ internal sealed class OfficialPatchJournal {
 
 	internal void SetIndexIntent(byte[] nextIndex) {
 		var hash = Hash(nextIndex);
-		if (data.Phase != "WritingBundles" && (data.Phase != "WritingIndex" || !Paths.Equals(data.ExpectedIndexSha256, hash)))
+		if (data.Phase != "WritingBundles" && (data.Phase != "WritingIndexUnverified" || !Paths.Equals(data.ExpectedIndexSha256, hash)))
 			throw new InvalidOperationException("A transaction may write only one expected index.");
 		data.ExpectedIndexSha256 = hash;
-		data.Phase = "WritingIndex";
+		data.Phase = "WritingIndexUnverified";
 		Save();
 	}
 
@@ -130,19 +130,22 @@ internal sealed class OfficialPatchJournal {
 				throw new InvalidOperationException("The transaction already has a physical index replacement.");
 			data.IndexReplacement = OfficialIndexReplacement.Prepare(record, nextIndex);
 			Save();
-			data.IndexReplacement.Write(record, nextIndex);
+			data.IndexReplacement.Write(record, nextIndex, () => {
+				data.Phase = "IndexVerified";
+				Save();
+			});
 		}
 	}
 
 	internal bool RollbackIndex(GGPK ggpk, byte[] beforeIndex) {
 		if (data.IndexReplacement is null)
 			return false;
-		data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!);
+		data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!, data.Phase);
 		return true;
 	}
 
 	internal void MarkCommitted() {
-		if (data.Phase != "WritingIndex" || data.ExpectedIndexSha256 is null)
+		if (data.Phase != "IndexVerified" || data.ExpectedIndexSha256 is null)
 			throw new InvalidOperationException("An index intent is required before committing.");
 		data.Phase = "Committed";
 		Save();
@@ -178,6 +181,7 @@ internal sealed class OfficialPatchJournal {
 	}
 
 	private static bool RecoverCore(GGPK ggpk, string contentPath) {
+		OfficialLooseBundlePatch.ValidateTarget(ggpk, contentPath);
 		contentPath = FullPath(Path.GetFullPath(contentPath));
 		var stateDirectory = FullPath(OfficialLooseBundlePatchState.GetStateDirectory(contentPath));
 		var transactions = FullPath(Path.Combine(stateDirectory, "transactions"));
@@ -216,12 +220,13 @@ internal sealed class OfficialPatchJournal {
 		if (!Paths.Equals(FullPath(data.ContentPath), contentPath) || data.Snapshots is null || data.Writes is null)
 			throw Invalid("Invalid transaction content path or file lists.");
 		ValidateHash(data.IndexSnapshotSha256);
-		if (data.Phase is not ("WritingBundles" or "WritingIndex" or "Committed")
+		if (data.Phase is not ("WritingBundles" or "WritingIndex" or "WritingIndexUnverified" or "IndexVerified" or "Committed")
 			|| (data.Phase == "WritingBundles") != (data.ExpectedIndexSha256 is null))
 			throw Invalid("Invalid transaction phase or index intent.");
 		if (data.ExpectedIndexSha256 is not null)
 			ValidateHash(data.ExpectedIndexSha256);
-		if (data.IndexReplacement is not null && data.ExpectedIndexSha256 is null)
+		if ((data.Phase == "IndexVerified" && data.IndexReplacement is null)
+			|| (data.IndexReplacement is not null && data.ExpectedIndexSha256 is null))
 			throw Invalid("Physical index replacement is missing its index intent.");
 
 		var indexPath = Below(directory, Path.Combine(directory, "index.bin"));
@@ -255,9 +260,7 @@ internal sealed class OfficialPatchJournal {
 			throw Invalid("Previous patch state does not match the index snapshot.");
 		var statePath = OfficialLooseBundlePatchState.GetStatePath(contentPath);
 		var currentState = File.Exists(statePath) ? ValidateState(File.ReadAllText(statePath), contentPath) : null;
-		if (ggpk.UnsafeGetStream() is FileStream backing && !Paths.Equals(FullPath(backing.Name), contentPath))
-			throw Invalid("GGPK stream does not match the transaction content path.");
-		data.IndexReplacement?.Validate(ggpk, beforeIndex, data.ExpectedIndexSha256!, data.Phase == "Committed");
+		data.IndexReplacement?.Validate(ggpk, beforeIndex, data.ExpectedIndexSha256!, data.Phase);
 		FileRecord? indexRecord = null;
 		string currentHash;
 		if (data.IndexReplacement is not null)
@@ -293,7 +296,7 @@ internal sealed class OfficialPatchJournal {
 				File.Delete(destination);
 		}
 		if (data.IndexReplacement is not null)
-			data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!);
+			data.IndexReplacement.Rollback(ggpk, beforeIndex, data.ExpectedIndexSha256!, data.Phase);
 		else
 			indexRecord!.Write(beforeIndex, indexRecord.Hash);
 		ggpk.Flush();

@@ -90,7 +90,14 @@ public static class OfficialLooseBundlePatch {
 
 	private static string GetCustomBundleDirectory(string contentPath) => Path.Combine(GetLooseBundlesDirectory(contentPath), "LibGGPK3");
 
+	internal static void ValidateTarget(GGPK ggpk, string contentPath) {
+		if (ggpk.UnsafeGetStream() is not FileStream backing
+			|| !Path.GetFullPath(backing.Name).Equals(Path.GetFullPath(contentPath), StringComparison.OrdinalIgnoreCase))
+			throw new InvalidOperationException("Official patch transactions require a FileStream backing the matching Content.ggpk path.");
+	}
+
 	private static OfficialLooseBundleTransaction BeginTransaction(string contentPath, string looseBundlesDirectory, LibGGPK3.Records.FileRecord indexRecord, IEnumerable<string>? destinations = null) {
+		ValidateTarget(indexRecord.Ggpk, contentPath);
 		var factory = (indexRecord.Ggpk as BundledGGPK)?.LooseBundleFactory
 			?? throw new InvalidOperationException("Official patches require a loose-bundle factory.");
 		if (!Path.GetFullPath(looseBundlesDirectory).Equals(factory.LooseBundlesDirectory, StringComparison.OrdinalIgnoreCase))
@@ -459,8 +466,7 @@ public static class OfficialLooseBundlePatch {
 
 	public static void Restore(BundledGGPK ggpk, string contentPath) {
 		using var operation = ggpk.EnterPatchOperation();
-		if (ggpk.UnsafeGetStream() is FileStream backing && !Path.GetFullPath(backing.Name).Equals(Path.GetFullPath(contentPath), StringComparison.OrdinalIgnoreCase))
-			throw new InvalidOperationException("The GGPK instance's backing file does not match the restore path.");
+		ValidateTarget(ggpk, contentPath);
 		if (ggpk.IsPatchSessionInvalidated || ggpk.LooseBundleFactory is null
 			|| !ggpk.LooseBundleFactory.LooseBundlesDirectory.Equals(GetLooseBundlesDirectory(contentPath), StringComparison.OrdinalIgnoreCase))
 			throw new InvalidOperationException("Reopen the matching official-client GGPK before restoring.");
@@ -479,6 +485,7 @@ public static class OfficialLooseBundlePatch {
 	}
 
 	private static void RestoreCore(GGPK ggpk, string contentPath) {
+		ValidateTarget(ggpk, contentPath);
 		var recovered = OfficialPatchJournal.Recover(ggpk, contentPath);
 		if (recovered && ggpk is BundledGGPK bundled)
 			bundled.ReloadIndex();

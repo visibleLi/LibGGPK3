@@ -61,7 +61,7 @@ internal sealed class OfficialIndexReplacement {
 		return bytes;
 	}
 
-	internal void Write(FileRecord record, byte[] next) {
+	internal void Write(FileRecord record, byte[] next, Action markVerified) {
 		var ggpk = record.Ggpk;
 		var stream = ggpk.UnsafeGetStream();
 		var bytes = NewRecord(next);
@@ -74,6 +74,7 @@ internal sealed class OfficialIndexReplacement {
 		Flush(stream);
 		if (stream.Length != NewOffset + NewLength || Hash(Read(stream, NewOffset, NewLength)) != NewRecordSha256)
 			throw Invalid("New index record did not persist completely.");
+		markVerified(); // Persist verification before the parent reference can change.
 		stream.Position = ParentOffset + PointerOffset;
 		stream.Write(BitConverter.GetBytes(NewOffset));
 		Flush(stream);
@@ -96,7 +97,7 @@ internal sealed class OfficialIndexReplacement {
 	}
 
 	// All reads/validation happen before the caller changes any GGPK, loose file or state.
-	internal void Validate(GGPK ggpk, byte[] before, string expectedIndexSha256, bool committed) {
+	internal void Validate(GGPK ggpk, byte[] before, string expectedIndexSha256, string phase) {
 		var stream = ggpk.UnsafeGetStream();
 		if (Container is null || Root is null || Parent is null || OldHeader is null || NewRecordSha256 is null
 			|| OriginalIndexSha256 is null || NextIndexSha256 is null || PlanSha256 is null || !StablePlan()
@@ -166,17 +167,22 @@ internal sealed class OfficialIndexReplacement {
 		}
 		var pointsOld = pointer.SequenceEqual(BitConverter.GetBytes(OldOffset));
 		var pointsNew = pointer.SequenceEqual(BitConverter.GetBytes(NewOffset));
+		if (phase == "WritingIndexUnverified") {
+			if (!oldComplete || !pointsOld || !container.AsSpan().SequenceEqual(Container))
+				throw Invalid("Unverified index replacement no longer has its intact original record and reference.");
+			return;
+		}
 		if ((!oldComplete && !freed) || (!pointsOld && !newComplete) || (!oldComplete && !newComplete)
-			|| (committed && (NextIndexSha256 != expectedIndexSha256 || !pointsNew || !newComplete || !old.AsSpan(0, 16).SequenceEqual(FreeHeader())
+			|| (phase == "Committed" && (NextIndexSha256 != expectedIndexSha256 || !pointsNew || !newComplete || !old.AsSpan(0, 16).SequenceEqual(FreeHeader())
 				|| !container.AsSpan(20, 8).SequenceEqual(free))))
 			throw Invalid("Neither the expected old/new record nor its reference is safely recoverable; preserve the journal.");
-		// A completed new record which no longer matches is an unexpected edit, even with an old reference.
+		// A full-length verified/legacy record must match; a prior rollback may already have truncated it.
 		if (stream.Length == NewOffset + NewLength && !newComplete)
 			throw Invalid("New index record does not match the journal; refusing to overwrite an update.");
 	}
 
-	internal void Rollback(GGPK ggpk, byte[] before, string expectedIndexSha256) {
-		Validate(ggpk, before, expectedIndexSha256, false);
+	internal void Rollback(GGPK ggpk, byte[] before, string expectedIndexSha256, string phase) {
+		Validate(ggpk, before, expectedIndexSha256, phase);
 		var stream = ggpk.UnsafeGetStream();
 		stream.Position = OldOffset;
 		// Only the first 16 bytes were touched when releasing the old record. Its body stays immutable.
